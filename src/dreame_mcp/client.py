@@ -37,11 +37,15 @@ from typing import Any
 from dotenv import load_dotenv
 
 from .rooms import (
+    CLEANING_MODE_NAMES,
     START_CUSTOM,
     SUCTION_LEVELS,
     WATER_LEVELS,
     RoomError,
     build_segment_payload,
+    lifting_mode_from_raw,
+    lifting_raw_with_mode,
+    parse_cleaning_mode,
     parse_level,
     resolve_room,
     rooms_from_map,
@@ -976,12 +980,13 @@ class DreameHomeClient:
         repeats: int = 1,
         suction: int | str | None = None,
         water: int | str | None = None,
+        mode: str | None = None,
     ) -> dict:
         """Start cleaning only the given rooms (ids or names), in the given order."""
         loop = asyncio.get_event_loop()
         try:
             return await asyncio.wait_for(
-                loop.run_in_executor(self._executor, self._clean_rooms_sync, rooms, repeats, suction, water),
+                loop.run_in_executor(self._executor, self._clean_rooms_sync, rooms, repeats, suction, water, mode),
                 timeout=MAP_FETCH_TIMEOUT,
             )
         except TimeoutError:
@@ -999,6 +1004,7 @@ class DreameHomeClient:
         repeats: int = 1,
         suction: int | str | None = None,
         water: int | str | None = None,
+        mode: str | None = None,
     ) -> dict:
         if not self._protocol:
             return {"success": False, "error": "Not connected"}
@@ -1013,6 +1019,7 @@ class DreameHomeClient:
         try:
             fan = parse_level(suction, SUCTION_LEVELS, "suction")
             wet = parse_level(water, WATER_LEVELS, "water")
+            want_mode = parse_cleaning_mode(mode)
         except RoomError as e:
             return {"success": False, "error": str(e)}
 
@@ -1041,12 +1048,34 @@ class DreameHomeClient:
 
         # Robot defaults for anything not given (what the app does too):
         # suction 4.4, water = mop pad humidity from wetness 28.1, else 4.5.
-        if fan is None or wet is None:
-            cur = self._read_props([(4, 4), (4, 5), (28, 1), (4, 26)])
-            if fan is None:
-                fan = int(cur.get("4.4") if cur.get("4.4") is not None else 1)
-            if wet is None:
-                wet = water_from_wetness(cur.get("28.1")) or int(cur.get("4.5") or 2)
+        # 4.23 = cleaning mode; 4.25 (self-wash base) + 15.3 (auto-empty) = mop lifting.
+        cur = self._read_props([(4, 4), (4, 5), (28, 1), (4, 23), (4, 25), (15, 3)])
+        if fan is None:
+            fan = int(cur.get("4.4") if cur.get("4.4") is not None else 1)
+        if wet is None:
+            wet = water_from_wetness(cur.get("28.1")) or int(cur.get("4.5") or 2)
+        lifting = cur.get("4.25") is not None and cur.get("15.3") is not None
+        raw_mode = cur.get("4.23")
+        mode_now = lifting_mode_from_raw(raw_mode) if lifting and isinstance(raw_mode, int) else None
+        mode_changed_from = None
+        if want_mode is not None and want_mode != mode_now:
+            if mode_now is None:
+                return {
+                    "success": False,
+                    "error": "changing the cleaning mode is supported only on self-wash bases with mop "
+                    "lifting; set vacuum/mop in the Dreame app",
+                }
+            new_raw = lifting_raw_with_mode(raw_mode, want_mode)
+            res = self._safe_call(
+                "send",
+                "set_properties",
+                [{"did": str(self._did), "siid": 4, "piid": 23, "value": new_raw}],
+            )
+            ok = isinstance(res, list) and res and all(isinstance(r, dict) and r.get("code") == 0 for r in res)
+            if not ok:
+                err = self._last_protocol_error or f"robot answered {res!r}"
+                return {"success": False, "error": f"could not switch cleaning mode: {err}"}
+            mode_changed_from, mode_now = mode_now, want_mode
         payload = build_segment_payload(ids, repeats, fan, wet, customized_capability=True)
         try:
             siid, aiid = START_CUSTOM
@@ -1068,6 +1097,8 @@ class DreameHomeClient:
             "repeats": repeats,
             "suction": fan,
             "water": wet,
+            "mode": CLEANING_MODE_NAMES.get(mode_now) if mode_now is not None else None,
+            "mode_changed_from": CLEANING_MODE_NAMES.get(mode_changed_from) if mode_changed_from is not None else None,
             "result": result,
         }
 

@@ -21,11 +21,13 @@ Unified control + telemetry. All operations return Markdown for LLM context.
 
 Rooms of the saved map as a Markdown table (id, name, type). Cached 10 minutes.
 
-## `dreame_clean_rooms(rooms, repeats=1, suction=None, water=None)`
+## `dreame_clean_rooms(rooms, repeats=1, suction=None, water=None, mode=None)`
 
 Start segment cleaning of the given rooms (ids or names/aliases, in order).
 `suction`: quiet/standard/strong/turbo; `water`: low/medium/high; defaults are
-the robot's current settings. Unknown names return the room list instead.
+the robot's current settings. `mode`: vacuum/mop/vacuum_and_mop/mop_after_vacuum
+(dry/wet/both) switches the robot's cleaning mode first (mop-lifting self-wash
+bases). Unknown names return the room list instead.
 
 ## `dreame_help(category=...)`
 

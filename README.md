@@ -124,14 +124,17 @@ given in the Dreame app (or its room type: Kitchen, Corridor, ...).
 
 - `dreame_rooms(refresh=False)` — table `id | name | type`. The list is cached
   for 10 minutes; `refresh=True` re-downloads the map.
-- `dreame_clean_rooms(rooms, repeats=1, suction=None, water=None)` — starts
+- `dreame_clean_rooms(rooms, repeats=1, suction=None, water=None, mode=None)` — starts
   cleaning only those rooms, in the given order. `rooms` takes ids or names;
   names match case-insensitively, also by room type in English or Russian
   (`"Kitchen"`, `"кухня"`, `"коридор"`, `"спальня"`, `3`). An unknown or
   ambiguous name returns the room list and sends nothing. `repeats` is 1-3;
   `suction` is `quiet|standard|strong|turbo`; `water` is `low|medium|high`.
-  Unset values use the robot's current settings, and the cleaning mode
-  (vacuum, mop, both) stays as set in the app.
+  Unset values use the robot's current settings. `mode` =
+  `vacuum|mop|vacuum_and_mop|mop_after_vacuum` (also `dry`/`wet`/`both`)
+  switches the robot's cleaning mode first; it stays so in the app. Mode
+  switching is implemented for self-wash bases with mop lifting (L10s/L20/L40
+  Ultra class); other models keep the mode set in the app.
 - Same through `dreame_tool(operation="rooms")` and
   `dreame_tool(operation="clean_rooms", param1="Kitchen,Corridor", param2=2)`.
 - REST: `GET /api/v1/rooms`, `POST /api/v1/rooms/clean`

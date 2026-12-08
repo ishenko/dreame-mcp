@@ -14,6 +14,9 @@ from dreame_mcp.rooms import (
     Room,
     RoomError,
     build_segment_payload,
+    lifting_mode_from_raw,
+    lifting_raw_with_mode,
+    parse_cleaning_mode,
     parse_level,
     resolve_room,
     rooms_from_map,
@@ -112,12 +115,32 @@ def test_split_rooms():
     assert split_rooms(None) == []
 
 
+def test_cleaning_mode_encoding():
+    assert parse_cleaning_mode("dry") == 0
+    assert parse_cleaning_mode("сухая") == 0
+    assert parse_cleaning_mode("Vacuum and mop") == 2
+    assert parse_cleaning_mode(None) is None
+    with pytest.raises(RoomError):
+        parse_cleaning_mode("steam")
+    # L40s Ultra: raw 2 = vacuum only, raw 0 = vacuum + mop; high bytes are kept.
+    assert lifting_mode_from_raw(2) == 0
+    assert lifting_mode_from_raw(0) == 2
+    assert lifting_mode_from_raw(0x1402) == 0
+    assert lifting_raw_with_mode(0x1400, 0) == 0x1402
+    assert lifting_raw_with_mode(0x1402, 2) == 0x1400
+    assert lifting_raw_with_mode(0x1402, 1) == 0x1401
+
+
 class _FakeClient(DreameHomeClient):
-    def __init__(self):
+    def __init__(self, raw_mode=2, lifting=True, set_code=0):
         super().__init__(username="u", password="p")
         self._protocol = object()
         self._did = "123"
         self.sent: list = []
+        self.set_props: list = []
+        self.raw_mode = raw_mode
+        self.lifting = lifting
+        self.set_code = set_code
 
     def _fetch_map_raw_sync(self):
         return b"MAP", "obj", [], "ru"
@@ -128,11 +151,18 @@ class _FakeClient(DreameHomeClient):
     def _safe_call(self, method, *args, **kwargs):
         cmd = args[0]
         if cmd == "get_properties":
-            return [
+            out = [
                 {"siid": 4, "piid": 4, "value": 2},
                 {"siid": 4, "piid": 5, "value": 2},
                 {"siid": 28, "piid": 1, "value": 3},
+                {"siid": 4, "piid": 23, "value": self.raw_mode},
             ]
+            if self.lifting:
+                out += [{"siid": 4, "piid": 25, "value": 0}, {"siid": 15, "piid": 3, "value": 1}]
+            return out
+        if cmd == "set_properties":
+            self.set_props.append(args[1])
+            return [{"siid": 4, "piid": 23, "code": self.set_code}]
         self.sent.append(args[1])
         return {"code": 0}
 
@@ -149,6 +179,36 @@ def test_clean_rooms_flow_uses_robot_defaults():
     # suction 4.4 = 2, water from wetness 3 -> 1
     assert sel == [[3, 1, 2, 1, 1], [5, 1, 2, 1, 1]]
     assert "Kitchen, Corridor" in _format_clean_rooms_md(out)
+    assert out["mode"] == "vacuum"
+    assert out["mode_changed_from"] is None
+    assert c.set_props == []
+
+
+def test_clean_rooms_keeps_mode_when_already_set():
+    c = _FakeClient(raw_mode=2)
+    out = c._clean_rooms_sync(["кухня"], mode="dry")
+    assert out["success"] and out["mode"] == "vacuum"
+    assert c.set_props == []
+
+
+def test_clean_rooms_switches_mode_before_start():
+    c = _FakeClient(raw_mode=0x1400)
+    out = c._clean_rooms_sync(["кухня"], mode="vacuum")
+    assert out["success"], out
+    assert c.set_props == [[{"did": "123", "siid": 4, "piid": 23, "value": 0x1402}]]
+    assert out["mode_changed_from"] == "vacuum_and_mop"
+    assert "switched from vacuum_and_mop to vacuum" in _format_clean_rooms_md(out)
+
+
+def test_clean_rooms_mode_failures_send_nothing():
+    c = _FakeClient(raw_mode=0, lifting=False)
+    out = c._clean_rooms_sync(["кухня"], mode="vacuum")
+    assert not out["success"] and "mop lifting" in out["error"]
+    c = _FakeClient(raw_mode=0, set_code=-1)
+    out = c._clean_rooms_sync(["кухня"], mode="vacuum")
+    assert not out["success"] and "could not switch" in out["error"]
+    assert c.sent == []
+    assert "invalid mode" in _FakeClient()._clean_rooms_sync(["кухня"], mode="steam")["error"]
 
 
 def test_clean_rooms_rejects_unknown_room_without_sending():

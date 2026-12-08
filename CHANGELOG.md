@@ -9,6 +9,8 @@ All notable changes to dreame-mcp are documented here.
   MCP tools, `rooms` / `clean_rooms` operations of `dreame_tool`, and
   `GET /api/v1/rooms`, `POST /api/v1/rooms/clean`. Rooms resolve by id, app name
   or room type (English and Russian aliases); unknown names send nothing.
+  `mode` (vacuum/mop/both, dry/wet) switches the cleaning mode on mop-lifting
+  self-wash bases before the start.
 - `DREAME_ENV_FILE`: load credentials from a dotenv file outside the client config.
 
 ### Fixed

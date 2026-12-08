@@ -318,10 +318,17 @@ async def dreame_clean_rooms(
         str | None,
         Field(description="Mop water: low | medium | high. Default: the robot's current setting."),
     ] = None,
+    mode: Annotated[
+        str | None,
+        Field(
+            description="vacuum (dry) | mop (wet) | vacuum_and_mop | mop_after_vacuum. Switches the robot's "
+            "cleaning mode (it stays so in the app). Default: keep the current mode."
+        ),
+    ] = None,
 ) -> str:
     """Start cleaning only the selected rooms (segment cleaning).
 
-    Uses the robot's current mode (vacuum / mop / both) from the Dreame app.
+    Uses the robot's current mode (vacuum / mop / both) unless `mode` is given.
     Unknown or ambiguous names return the room list instead of starting.
 
     ## Return Format
@@ -331,9 +338,10 @@ async def dreame_clean_rooms(
     ## Examples
     dreame_clean_rooms(rooms=["Kitchen"])
     dreame_clean_rooms(rooms=["спальня", "коридор"], repeats=2, suction="strong")
+    dreame_clean_rooms(rooms=["кухня"], mode="vacuum")
     """
     data = await clean_rooms_data(
-        _state.get("client"), split_rooms(rooms), repeats=repeats, suction=suction, water=water
+        _state.get("client"), split_rooms(rooms), repeats=repeats, suction=suction, water=water, mode=mode
     )
     return _format_clean_rooms_md(data)
 
@@ -869,6 +877,7 @@ async def api_clean_rooms(payload: dict):
         repeats=payload.get("repeats", 1),
         suction=payload.get("suction"),
         water=payload.get("water"),
+        mode=payload.get("mode"),
     )
     if not data.get("success"):
         raise HTTPException(status_code=400, detail=data.get("error"))

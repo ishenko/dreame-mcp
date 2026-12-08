@@ -45,6 +45,27 @@ ROOM_TYPES: dict[int, tuple[str, ...]] = {
 SUCTION_LEVELS = {"quiet": 0, "standard": 1, "strong": 2, "turbo": 3}
 WATER_LEVELS = {"low": 1, "medium": 2, "high": 3}
 
+# DreameVacuumCleaningMode (Tasshack enum) and friendly aliases.
+CLEANING_MODES = {"vacuum": 0, "mop": 1, "vacuum_and_mop": 2, "mop_after_vacuum": 3}
+CLEANING_MODE_ALIASES = {
+    "dry": "vacuum",
+    "sweep": "vacuum",
+    "sweeping": "vacuum",
+    "\u0441\u0443\u0445\u0430\u044f": "vacuum",  # dry (ru)
+    "wet": "mop",
+    "mopping": "mop",
+    "\u0432\u043b\u0430\u0436\u043d\u0430\u044f": "mop",  # wet (ru)
+    "both": "vacuum_and_mop",
+    "sweeping_and_mopping": "vacuum_and_mop",
+    "mopping_after_sweeping": "mop_after_vacuum",
+}
+CLEANING_MODE_NAMES = {v: k for k, v in CLEANING_MODES.items()}
+# CLEANING_MODE (4.23) on self-wash bases with mop lifting is a group value whose
+# low two bits hold the mode, with vacuum and vacuum+mop swapped relative to the enum.
+# ref: device.py _cleaning_mode_changed / _update_cleaning_mode / split_group_value
+_LIFTING_MODE_TO_RAW = {0: 2, 1: 1, 2: 0, 3: 3}
+_LIFTING_RAW_TO_MODE = {v: k for k, v in _LIFTING_MODE_TO_RAW.items()}
+
 
 class RoomError(ValueError):
     """A room selector did not resolve to exactly one segment."""
@@ -187,3 +208,24 @@ def build_segment_payload(
         {"piid": PIID_STATUS, "value": SEGMENT_CLEANING_STATUS},
         {"piid": PIID_CLEANING_PROPERTIES, "value": value},
     ]
+
+
+def parse_cleaning_mode(value: str | None) -> int | None:
+    """'vacuum' | 'mop' | 'vacuum_and_mop' | 'mop_after_vacuum' (or dry/wet/both) -> enum value."""
+    if value is None or str(value).strip() == "":
+        return None
+    v = _norm(str(value)).replace(" ", "_")
+    v = CLEANING_MODE_ALIASES.get(v, v)
+    if v in CLEANING_MODES:
+        return CLEANING_MODES[v]
+    raise RoomError(f"invalid mode {value!r}; use one of {sorted(CLEANING_MODES)} (or dry/wet/both)")
+
+
+def lifting_mode_from_raw(raw: int) -> int:
+    """Enum cleaning mode from the 4.23 group value (mop-lifting self-wash bases)."""
+    return _LIFTING_RAW_TO_MODE[int(raw) & 0x03]
+
+
+def lifting_raw_with_mode(raw: int, mode: int) -> int:
+    """4.23 group value with the mode bits replaced, other settings kept."""
+    return (int(raw) & ~0x03) | _LIFTING_MODE_TO_RAW[int(mode)]

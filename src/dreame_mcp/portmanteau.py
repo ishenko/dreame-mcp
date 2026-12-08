@@ -55,7 +55,8 @@ async def dreame_tool(
         dict | None,
         Field(
             description="clean_rooms: optional {rooms: [...], repeats: 1-3, "
-            "suction: quiet|standard|strong|turbo, water: low|medium|high}."
+            "suction: quiet|standard|strong|turbo, water: low|medium|high, "
+            "mode: vacuum|mop|vacuum_and_mop|mop_after_vacuum}."
         ),
     ] = None,
 ) -> str:
@@ -113,6 +114,7 @@ async def dreame_tool(
                 repeats=p.get("repeats", param2 or 1),
                 suction=p.get("suction"),
                 water=p.get("water"),
+                mode=p.get("mode"),
             )
             return _format_clean_rooms_md(data)
 
@@ -234,10 +236,10 @@ async def fetch_rooms_data(client, refresh: bool = False) -> dict:
     return await client.get_rooms(refresh=refresh)
 
 
-async def clean_rooms_data(client, rooms: list, repeats=1, suction=None, water=None) -> dict:
+async def clean_rooms_data(client, rooms: list, repeats=1, suction=None, water=None, mode=None) -> dict:
     if client is None:
         return {"success": False, "error": "No client - check environment variables."}
-    return await client.clean_rooms(rooms, repeats=repeats, suction=suction, water=water)
+    return await client.clean_rooms(rooms, repeats=repeats, suction=suction, water=water, mode=mode)
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +324,13 @@ def _format_clean_rooms_md(data: dict) -> str:
             "### Room cleaning started\n\n"
             f"**Rooms:** {', '.join(data.get('rooms', []))} (ids {data.get('room_ids')})\n"
             f"**Passes:** {data.get('repeats')} · **Suction:** {data.get('suction')} · **Water:** {data.get('water')}"
+            + (f" · **Mode:** {data['mode']}" if data.get("mode") else "")
+            + (
+                f"\n**Note:** robot cleaning mode switched from {data['mode_changed_from']} to {data['mode']} "
+                "(stays so in the app)"
+                if data.get("mode_changed_from")
+                else ""
+            )
         )
     msg = f"### Room cleaning failed\n\n**Error:** {data.get('error', 'Unknown error')}"
     if data.get("rooms"):
