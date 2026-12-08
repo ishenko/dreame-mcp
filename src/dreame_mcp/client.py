@@ -12,6 +12,7 @@ Env vars:
     DREAME_TOKEN        Lokal MiIO token
     DREAME_DID          Device ID (optional, auto-selected if single device)
     DREAME_AUTH_KEY     Refresh token from previous login (optional, speeds up startup)
+    DREAME_ENV_FILE     Optional dotenv file with the variables above (loaded first)
     DREAME_REF_PATH     Path to Tasshack/dreame-vacuum clone
                         (default: D:/Dev/repos/external/tasshack_dreame_vacuum_ref)
 """
@@ -26,6 +27,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import types as _types
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -33,6 +35,18 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+
+from .rooms import (
+    START_CUSTOM,
+    SUCTION_LEVELS,
+    WATER_LEVELS,
+    RoomError,
+    build_segment_payload,
+    parse_level,
+    resolve_room,
+    rooms_from_map,
+    water_from_wetness,
+)
 
 logger = logging.getLogger("dreame-mcp.client")
 
@@ -43,6 +57,7 @@ logger = logging.getLogger("dreame-mcp.client")
 EXECUTOR_TIMEOUT = 35  # max wall-clock for any run_in_executor call
 MAP_FETCH_TIMEOUT = 60  # signed URL + decode/render; align with tests and slow cloud
 CONNECT_TIMEOUT = 30  # login + MQTT setup
+ROOMS_CACHE_TTL = 600  # room list changes only when the map is edited in the app
 
 # ---------------------------------------------------------------------------
 # Tasshack ref clone bootstrap
@@ -394,6 +409,8 @@ class DreameHomeClient:
         self._last_protocol_error: str | None = None
         # Reason for a failed DreameHome cloud login (surfaced via /api/v1/health).
         self._cloud_error: str | None = None
+        # (monotonic time, [Room]) of the last decoded saved map.
+        self._rooms_cache: tuple[float, list] | None = None
 
     @property
     def cloud_error(self) -> str | None:
@@ -889,76 +906,250 @@ class DreameHomeClient:
                 "timeout": True,
             }
 
+    def _decode_map(self, raw: bytes) -> Any:
+        """Decode a map blob into a Tasshack MapData (None when decoding fails)."""
+        if not _map_decoder_cls:
+            return None
+        mm = self._map_manager
+        vslam = bool(getattr(mm, "_vslam_map", False)) if mm is not None else False
+        aes_iv = getattr(mm, "_aes_iv", None) if mm is not None else None
+        dec = _map_decoder_cls.decode_map(_map_raw_bytes_to_str(raw), vslam, 0, aes_iv, None)
+        mdl = dec[0] if isinstance(dec, tuple) and dec else dec
+        if mdl is None:
+            return None
+        # The decoder keys cleaning_sequence by str (JSON), the renderer indexes it
+        # by int segment id; without this every render dies with KeyError.
+        seq = getattr(mdl, "cleaning_sequence", None)
+        if isinstance(seq, dict):
+            fixed: dict[int, Any] = {}
+            for k, v in seq.items():
+                try:
+                    fixed[int(k)] = v
+                except (TypeError, ValueError):
+                    continue
+            mdl.cleaning_sequence = fixed
+        return mdl
+
+    # ------------------------------------------------------------------
+    # Rooms (segment cleaning)
+    # ------------------------------------------------------------------
+
+    async def get_rooms(self, refresh: bool = False) -> dict:
+        """Rooms of the current saved map: [{id, name, type, aliases, neighbors}]."""
+        loop = asyncio.get_event_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(self._executor, self._get_rooms_sync, refresh),
+                timeout=MAP_FETCH_TIMEOUT,
+            )
+        except TimeoutError:
+            return {"success": False, "error": f"Room list timed out ({MAP_FETCH_TIMEOUT}s)"}
+
+    def _get_rooms_sync(self, refresh: bool = False) -> dict:
+        cached = self._rooms_cache
+        if not refresh and cached and time.monotonic() - cached[0] < ROOMS_CACHE_TTL:
+            return {"success": True, "rooms": [r.to_dict() for r in cached[1]], "cached": True}
+        if not self._protocol:
+            return {"success": False, "error": "Not connected"}
+        with self._map_fetch_lock:
+            try:
+                raw, _name, _attempted, _ctry = self._fetch_map_raw_sync()
+            except Exception as e:
+                logger.exception("room list: map fetch failed")
+                return {"success": False, "error": f"map fetch failed: {e}"}
+        if not raw or _map_bytes_looks_like_error_json(raw):
+            return {"success": False, "error": "map fetch failed (robot or cloud unreachable)"}
+        try:
+            mdl = self._decode_map(raw)
+        except Exception as e:
+            logger.exception("room list: decode failed")
+            return {"success": False, "error": f"map decode failed: {e}"}
+        if mdl is None:
+            return {"success": False, "error": "map decode returned no data"}
+        rooms = rooms_from_map(mdl)
+        self._rooms_cache = (time.monotonic(), rooms)
+        return {"success": True, "rooms": [r.to_dict() for r in rooms], "cached": False}
+
+    async def clean_rooms(
+        self,
+        rooms: list[int | str],
+        repeats: int = 1,
+        suction: int | str | None = None,
+        water: int | str | None = None,
+    ) -> dict:
+        """Start cleaning only the given rooms (ids or names), in the given order."""
+        loop = asyncio.get_event_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(self._executor, self._clean_rooms_sync, rooms, repeats, suction, water),
+                timeout=MAP_FETCH_TIMEOUT,
+            )
+        except TimeoutError:
+            return {"success": False, "error": f"Room cleaning request timed out ({MAP_FETCH_TIMEOUT}s)"}
+
+    def _read_props(self, keys: list[tuple[int, int]]) -> dict[str, Any]:
+        dids = _miot_did_slots(len(keys), str(self._did) if self._did else None)
+        req = [{"did": d, "siid": s, "piid": p} for (s, p), d in zip(keys, dids, strict=True)]
+        res = self._safe_call("send", "get_properties", req) or []
+        return {f"{r['siid']}.{r['piid']}": r.get("value") for r in res if isinstance(r, dict) and "value" in r}
+
+    def _clean_rooms_sync(
+        self,
+        rooms: list[int | str],
+        repeats: int = 1,
+        suction: int | str | None = None,
+        water: int | str | None = None,
+    ) -> dict:
+        if not self._protocol:
+            return {"success": False, "error": "Not connected"}
+        if not rooms:
+            return {"success": False, "error": "no rooms given"}
+        try:
+            repeats = int(repeats or 1)
+        except (TypeError, ValueError):
+            return {"success": False, "error": f"invalid repeats {repeats!r} (1-3)"}
+        if not 1 <= repeats <= 3:
+            return {"success": False, "error": f"invalid repeats {repeats} (1-3)"}
+        try:
+            fan = parse_level(suction, SUCTION_LEVELS, "suction")
+            wet = parse_level(water, WATER_LEVELS, "water")
+        except RoomError as e:
+            return {"success": False, "error": str(e)}
+
+        listing = self._get_rooms_sync(refresh=False)
+        if not listing.get("success"):
+            return listing
+        known = self._rooms_cache[1] if self._rooms_cache else []
+        try:
+            picked = [resolve_room(sel, known) for sel in rooms]
+        except RoomError as e:
+            # Names may have changed in the app since the cache was filled.
+            listing = self._get_rooms_sync(refresh=True)
+            if not listing.get("success"):
+                return listing
+            known = self._rooms_cache[1] if self._rooms_cache else []
+            try:
+                picked = [resolve_room(sel, known) for sel in rooms]
+            except RoomError:
+                return {"success": False, "error": str(e), "rooms": listing.get("rooms", [])}
+        ids: list[int] = []
+        names: list[str] = []
+        for r in picked:
+            if r.id not in ids:
+                ids.append(r.id)
+                names.append(r.name)
+
+        # Robot defaults for anything not given (what the app does too):
+        # suction 4.4, water = mop pad humidity from wetness 28.1, else 4.5.
+        if fan is None or wet is None:
+            cur = self._read_props([(4, 4), (4, 5), (28, 1), (4, 26)])
+            if fan is None:
+                fan = int(cur.get("4.4") if cur.get("4.4") is not None else 1)
+            if wet is None:
+                wet = water_from_wetness(cur.get("28.1")) or int(cur.get("4.5") or 2)
+        payload = build_segment_payload(ids, repeats, fan, wet, customized_capability=True)
+        try:
+            siid, aiid = START_CUSTOM
+            result = self._safe_call(
+                "send", "action", {"did": str(self._did), "siid": siid, "aiid": aiid, "in": payload}
+            )
+        except Exception as e:
+            logger.exception("clean_rooms failed")
+            return {"success": False, "error": str(e)}
+        code = result.get("code") if isinstance(result, dict) else None
+        if result is None or (code is not None and code != 0):
+            err = self._last_protocol_error or f"robot answered {result!r}"
+            return {"success": False, "error": f"room cleaning rejected: {err}", "room_ids": ids}
+        return {
+            "success": True,
+            "message": f"Cleaning {', '.join(names)}",
+            "room_ids": ids,
+            "rooms": names,
+            "repeats": repeats,
+            "suction": fan,
+            "water": wet,
+            "result": result,
+        }
+
+    def _fetch_map_raw_sync(self) -> tuple[bytes | None, str | None, list[dict[str, str]], Any]:
+        """Download the current map blob (signed URL, get_device_file, property 23.1, get_file_url).
+
+        Returns (raw, object_name, attempted_steps, country). Caller holds _map_fetch_lock.
+        """
+        name_resolved = self._resolve_live_map_object_name()
+        raw: bytes | None = None
+        on_display: str | None = name_resolved
+        attempted: list[dict[str, str]] = []
+        ctry = getattr(self._protocol, "_country", None)
+        if ctry is None and getattr(self._protocol, "cloud", None) is not None:
+            ctry = getattr(self._protocol.cloud, "_country", None)
+
+        if name_resolved and str(name_resolved).strip("/"):
+            on_display = str(name_resolved).strip()
+            logger.info(
+                "Map fetch: object_name=%s (signed-URL first; get_device_file fallback)",
+                on_display,
+            )
+            raw = self._fetch_map_bytes_from_cloud_url(on_display)
+            if raw and not _map_bytes_looks_like_error_json(raw):
+                logger.info(
+                    "Map fetch: %d bytes via signed-URL + get_file",
+                    len(raw),
+                )
+                attempted.append({"step": "get_interim_file_url+get_file", "object_name": on_display or ""})
+            else:
+                raw = None
+            if not raw and on_display:
+                fail_count = 0
+                max_fails = 2
+                for file_type in ("map", 0):
+                    if fail_count >= max_fails or raw is not None:
+                        break
+                    step = f"get_device_file:{file_type!s}"
+                    attempted.append({"step": step, "object_name": on_display or ""})
+                    chunk = self._safe_call("get_device_file", on_display, file_type)
+                    if chunk is not None and not _map_bytes_looks_like_error_json(chunk):
+                        raw = chunk
+                        logger.info("Map fetch: %s -> %d bytes", step, len(raw or b""))
+                        break
+                    fail_count += 1
+
+        if not raw:
+            logger.info("Map: trying property-based retrieval (siid=23, piid=1)")
+            try:
+                mslot = _miot_did_slots(1, str(self._did) if self._did else None)[0]
+                res = self._safe_call("get_properties", [{"did": mslot, "siid": 23, "piid": 1}])
+                if res and isinstance(res, list) and "value" in res[0]:
+                    raw_val = res[0]["value"]
+                    if isinstance(raw_val, str) and raw_val:
+                        raw = base64.b64decode(raw_val)
+                        on_display = "property_23_1"
+                        logger.info("Map fetch: property 23.1 -> %d bytes", len(raw))
+            except Exception as e:
+                logger.warning("Property-based map fetch failed: %s", e)
+
+        if not raw and on_display and not str(on_display).startswith("property_"):
+            o = str(on_display).strip()
+            if o:
+                obj_for_url = o if o.startswith("/") else f"/{o}"
+                try:
+                    url_data = self._safe_call("get_file_url", obj_for_url)
+                    url = None
+                    if isinstance(url_data, dict):
+                        url = url_data.get("url") or url_data.get("fileUrl")
+                    if isinstance(url, str) and url.strip():
+                        raw = self._safe_call("get_file", url.strip())
+                except Exception as e:
+                    logger.debug("get_file_url fallback: %s", e)
+
+        return raw, on_display, attempted, ctry
+
     def _get_map_sync(self) -> dict:
         with self._map_fetch_lock:
             if not self._protocol:
                 return {"success": False, "error": "Not connected"}
             try:
-                name_resolved = self._resolve_live_map_object_name()
-                raw: bytes | None = None
-                on_display: str | None = name_resolved
-                attempted: list[dict[str, str]] = []
-                ctry = getattr(self._protocol, "_country", None)
-                if ctry is None and getattr(self._protocol, "cloud", None) is not None:
-                    ctry = getattr(self._protocol.cloud, "_country", None)
-
-                if name_resolved and str(name_resolved).strip("/"):
-                    on_display = str(name_resolved).strip()
-                    logger.info(
-                        "Map fetch: object_name=%s (signed-URL first; get_device_file fallback)",
-                        on_display,
-                    )
-                    raw = self._fetch_map_bytes_from_cloud_url(on_display)
-                    if raw and not _map_bytes_looks_like_error_json(raw):
-                        logger.info(
-                            "Map fetch: %d bytes via signed-URL + get_file",
-                            len(raw),
-                        )
-                        attempted.append({"step": "get_interim_file_url+get_file", "object_name": on_display or ""})
-                    else:
-                        raw = None
-                    if not raw and on_display:
-                        fail_count = 0
-                        max_fails = 2
-                        for file_type in ("map", 0):
-                            if fail_count >= max_fails or raw is not None:
-                                break
-                            step = f"get_device_file:{file_type!s}"
-                            attempted.append({"step": step, "object_name": on_display or ""})
-                            chunk = self._safe_call("get_device_file", on_display, file_type)
-                            if chunk is not None and not _map_bytes_looks_like_error_json(chunk):
-                                raw = chunk
-                                logger.info("Map fetch: %s -> %d bytes", step, len(raw or b""))
-                                break
-                            fail_count += 1
-
-                if not raw:
-                    logger.info("Map: trying property-based retrieval (siid=23, piid=1)")
-                    try:
-                        mslot = _miot_did_slots(1, str(self._did) if self._did else None)[0]
-                        res = self._safe_call("get_properties", [{"did": mslot, "siid": 23, "piid": 1}])
-                        if res and isinstance(res, list) and "value" in res[0]:
-                            raw_val = res[0]["value"]
-                            if isinstance(raw_val, str) and raw_val:
-                                raw = base64.b64decode(raw_val)
-                                on_display = "property_23_1"
-                                logger.info("Map fetch: property 23.1 -> %d bytes", len(raw))
-                    except Exception as e:
-                        logger.warning("Property-based map fetch failed: %s", e)
-
-                if not raw and on_display and not str(on_display).startswith("property_"):
-                    o = str(on_display).strip()
-                    if o:
-                        obj_for_url = o if o.startswith("/") else f"/{o}"
-                        try:
-                            url_data = self._safe_call("get_file_url", obj_for_url)
-                            url = None
-                            if isinstance(url_data, dict):
-                                url = url_data.get("url") or url_data.get("fileUrl")
-                            if isinstance(url, str) and url.strip():
-                                raw = self._safe_call("get_file", url.strip())
-                        except Exception as e:
-                            logger.debug("get_file_url fallback: %s", e)
+                raw, on_display, attempted, ctry = self._fetch_map_raw_sync()
 
                 if not raw or _map_bytes_looks_like_error_json(raw):
                     return {
@@ -982,21 +1173,13 @@ class DreameHomeClient:
 
                 if _map_decoder_cls and self._map_renderer:
                     try:
-                        raw_str = _map_raw_bytes_to_str(raw)
-                        mm = self._map_manager
-                        vslam = bool(getattr(mm, "_vslam_map", False)) if mm is not None else False
-                        aes_iv = getattr(mm, "_aes_iv", None) if mm is not None else None
-                        dec = _map_decoder_cls.decode_map(raw_str, vslam, 0, aes_iv, None)
-                        mdl: Any = None
-                        if isinstance(dec, tuple) and len(dec) > 0:
-                            mdl = dec[0]
-                        elif dec is not None:
-                            mdl = dec
+                        mdl = self._decode_map(raw)
                         if mdl is not None:
+                            result["map_data"] = _map_object_to_dict(mdl)
+                            result["map_data"]["room_list"] = [r.to_dict() for r in rooms_from_map(mdl)]
                             out = self._map_renderer.render_map(mdl, 0, 0)
                             if out:
                                 result["image"] = base64.b64encode(out).decode()
-                            result["map_data"] = _map_object_to_dict(mdl)
                         else:
                             result["render_error"] = (
                                 "decode_map returned no MapData (partial decode failed or wrong key)"
@@ -1103,6 +1286,11 @@ def _point_to_dict(point) -> dict | None:
 
 def client_from_env() -> DreameHomeClient | None:
     """Build a DreameHomeClient from environment variables supporting Hybrid Mode."""
+    env_file = os.environ.get("DREAME_ENV_FILE", "").strip()
+    if env_file:
+        # Secrets kept outside the MCP client config (e.g. a 0600 file on a data volume).
+        if not load_dotenv(env_file, override=False):
+            logger.warning("DREAME_ENV_FILE=%s not found or empty", env_file)
     load_dotenv()
     if not os.environ.get("DREAME_USER") and not os.environ.get("DREAME_IP"):
         # Fleet starters may launch uvicorn with a CWD outside the repo root,

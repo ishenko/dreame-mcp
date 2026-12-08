@@ -2,6 +2,22 @@
 
 All notable changes to dreame-mcp are documented here.
 
+## [Unreleased] - 2026-12-08 (room cleaning)
+
+### Added
+- **Clean selected rooms**: `dreame_rooms()` and `dreame_clean_rooms(rooms, repeats, suction, water)`
+  MCP tools, `rooms` / `clean_rooms` operations of `dreame_tool`, and
+  `GET /api/v1/rooms`, `POST /api/v1/rooms/clean`. Rooms resolve by id, app name
+  or room type (English and Russian aliases); unknown names send nothing.
+- `DREAME_ENV_FILE`: load credentials from a dotenv file outside the client config.
+
+### Fixed
+- Map PNG render crashed with `KeyError` on maps with a cleaning sequence: the
+  decoder keys `cleaning_sequence` by string, the renderer by int.
+- Tool annotations use the standard `readOnlyHint` / `destructiveHint`
+  (was a non-standard `readonly` key that clients ignored).
+- Dependencies: `pyopenssl` and `certifi`, needed by Tasshack dreame-vacuum v2.0.x.
+
 ## [Unreleased] - 2026-09-06 (honest status)
 
 ### Fixed

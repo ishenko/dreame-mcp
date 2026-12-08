@@ -6,6 +6,7 @@ Talks to DreameHome cloud via DreameHomeClient (no local token needed).
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -25,6 +26,8 @@ _DreameOperation = Literal[
     "pause",
     "go_home",
     "find_robot",
+    "rooms",
+    "clean_rooms",
 ]
 
 
@@ -33,21 +36,27 @@ async def dreame_tool(
     operation: Annotated[
         _DreameOperation,
         Field(
-            description="Operation to perform: status/battery/map telemetry or "
-            "start_clean/stop/pause/go_home/find_robot control commands."
+            description="Operation to perform: status/battery/map/rooms telemetry or "
+            "start_clean/clean_rooms/stop/pause/go_home/find_robot control commands."
         ),
     ] = "status",
     param1: Annotated[
         str | float | None,
-        Field(description="Optional operation parameter (unused by current operations)."),
+        Field(
+            description="clean_rooms: room id or name, or several separated by commas "
+            "(e.g. 'Kitchen' or '3,5'). Unused by other operations."
+        ),
     ] = None,
     param2: Annotated[
         str | float | None,
-        Field(description="Optional second operation parameter (unused by current operations)."),
+        Field(description="clean_rooms: number of passes 1-3 (default 1). Unused by other operations."),
     ] = None,
     payload: Annotated[
         dict | None,
-        Field(description="Optional structured payload (unused by current operations)."),
+        Field(
+            description="clean_rooms: optional {rooms: [...], repeats: 1-3, "
+            "suction: quiet|standard|strong|turbo, water: low|medium|high}."
+        ),
     ] = None,
 ) -> str:
     """Unified control tool for Dreame robot vacuum (DreameHome cloud).
@@ -65,6 +74,8 @@ async def dreame_tool(
     dreame_tool(operation="status")
     dreame_tool(operation="map")
     dreame_tool(operation="start_clean")
+    dreame_tool(operation="rooms")
+    dreame_tool(operation="clean_rooms", param1="Kitchen,Corridor")
     """
     correlation_id = "direct"
     if ctx is not None:
@@ -89,6 +100,22 @@ async def dreame_tool(
             data = await fetch_map_data(client)
             return _format_map_md(data)
 
+        if op == "rooms":
+            data = await fetch_rooms_data(client, refresh=bool(param1))
+            return _format_rooms_md(data)
+
+        if op == "clean_rooms":
+            p = payload or {}
+            sel = p.get("rooms", param1)
+            data = await clean_rooms_data(
+                client,
+                split_rooms(sel),
+                repeats=p.get("repeats", param2 or 1),
+                suction=p.get("suction"),
+                water=p.get("water"),
+            )
+            return _format_clean_rooms_md(data)
+
         if op in ("start_clean", "stop", "pause", "go_home", "find_robot"):
             data = await execute_control_data(client, op)
             return _format_control_md(data, op)
@@ -98,6 +125,8 @@ async def dreame_tool(
             "**Valid operations:**\n"
             "- `status`: Full telemetry\n"
             "- `map`: LIDAR map retrieval\n"
+            "- `rooms`: Rooms of the saved map (id, name)\n"
+            "- `clean_rooms`: Clean selected rooms only (param1 = names or ids)\n"
             "- `start_clean`, `stop`, `pause`, `go_home`, `find_robot`: Navigation & Control\n"
             "- `battery`: Quick battery check"
         )
@@ -177,6 +206,40 @@ async def execute_control_data(client, cmd: str) -> dict:
     return await client.control(cmd)
 
 
+def split_rooms(sel) -> list[int | str]:
+    """Accept a list, a single id/name, or a comma/semicolon separated string."""
+    if sel is None:
+        return []
+    if isinstance(sel, (list, tuple)):
+        items = list(sel)
+    elif isinstance(sel, float) and sel.is_integer():
+        items = [int(sel)]
+    else:
+        items = [x for x in re.split(r"[,;]", str(sel))]
+    out: list[int | str] = []
+    for x in items:
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        if isinstance(x, str):
+            x = x.strip()
+            if not x:
+                continue
+        out.append(x)
+    return out
+
+
+async def fetch_rooms_data(client, refresh: bool = False) -> dict:
+    if client is None:
+        return {"success": False, "error": "No client - check environment variables."}
+    return await client.get_rooms(refresh=refresh)
+
+
+async def clean_rooms_data(client, rooms: list, repeats=1, suction=None, water=None) -> dict:
+    if client is None:
+        return {"success": False, "error": "No client - check environment variables."}
+    return await client.clean_rooms(rooms, repeats=repeats, suction=suction, water=water)
+
+
 # ---------------------------------------------------------------------------
 # Markdown Formatters (For AI/MCP context)
 # ---------------------------------------------------------------------------
@@ -238,6 +301,32 @@ def _format_map_md(data: dict) -> str:
         lines.append(f"\n> [!WARNING]\n> Render error: {data['render_error']}")
 
     return "\n".join(lines)
+
+
+def _format_rooms_md(data: dict) -> str:
+    if not data.get("success"):
+        return f"### Rooms unavailable\n\n**Error:** {data.get('error', 'Unknown error')}"
+    rooms = data.get("rooms") or []
+    if not rooms:
+        return "### Rooms\n\nThe saved map has no rooms yet."
+    lines = ["## Rooms", "| id | name | type |", "|---|---|---|"]
+    for r in rooms:
+        lines.append(f"| {r['id']} | {r['name']} | {r['type']} |")
+    lines.append("\nClean with `dreame_clean_rooms(rooms=[...])` (names or ids).")
+    return "\n".join(lines)
+
+
+def _format_clean_rooms_md(data: dict) -> str:
+    if data.get("success"):
+        return (
+            "### Room cleaning started\n\n"
+            f"**Rooms:** {', '.join(data.get('rooms', []))} (ids {data.get('room_ids')})\n"
+            f"**Passes:** {data.get('repeats')} · **Suction:** {data.get('suction')} · **Water:** {data.get('water')}"
+        )
+    msg = f"### Room cleaning failed\n\n**Error:** {data.get('error', 'Unknown error')}"
+    if data.get("rooms"):
+        msg += "\n\n**Rooms:** " + ", ".join(f"{r['id']}={r['name']}" for r in data["rooms"])
+    return msg
 
 
 def _format_control_md(data: dict, cmd: str) -> str:

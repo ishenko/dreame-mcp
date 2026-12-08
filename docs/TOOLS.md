@@ -14,6 +14,18 @@ Unified control + telemetry. All operations return Markdown for LLM context.
 | `pause` | Pause cleaning |
 | `go_home` | Return to dock |
 | `find_robot` | Play the locator sound |
+| `rooms` | Rooms of the saved map (id, name, type) |
+| `clean_rooms` | Clean only the rooms in `param1` (names/ids, comma-separated); `param2` = passes 1-3 |
+
+## `dreame_rooms(refresh=False)`
+
+Rooms of the saved map as a Markdown table (id, name, type). Cached 10 minutes.
+
+## `dreame_clean_rooms(rooms, repeats=1, suction=None, water=None)`
+
+Start segment cleaning of the given rooms (ids or names/aliases, in order).
+`suction`: quiet/standard/strong/turbo; `water`: low/medium/high; defaults are
+the robot's current settings. Unknown names return the room list instead.
 
 ## `dreame_help(category=...)`
 
@@ -50,6 +62,8 @@ fan speed) with a plain-text fallback.
 | `GET /api/v1/health` | Liveness probe |
 | `GET /api/v1/status` | Robot status JSON |
 | `GET /api/v1/map` | Map JSON (rooms, path, zones, image) |
+| `GET /api/v1/rooms` | Room list `{rooms: [{id, name, type, aliases}]}` |
+| `POST /api/v1/rooms/clean` | `{rooms, repeats?, suction?, water?}` segment cleaning |
 | `GET /api/v1/map/png` | Rendered floor plan PNG |
 | `GET /api/v1/map/pgm` / `yaml` | ROS2 nav2_map_server pair |
 | `POST /api/v1/control/{cmd}` | start_clean/stop/pause/go_home/find_robot |

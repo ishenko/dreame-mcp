@@ -16,7 +16,8 @@ Protocol layer extracted from [Tasshack/dreame-vacuum](https://github.com/Tassha
 
 ## Features
 
-- **MCP tools**: `dreame_tool(operation=...)`  status, map, start_clean, stop, pause, go_home, find_robot, battery
+- **MCP tools**: `dreame_tool(operation=...)`  status, map, rooms, start_clean, clean_rooms, stop, pause, go_home, find_robot, battery
+- **Room cleaning**: `dreame_rooms()` lists the rooms of the saved map; `dreame_clean_rooms(rooms=[...])` cleans only the chosen rooms (see below)
 - **MCP tools**: `dreame_help(category)`, `dreame_agentic_workflow(goal)` with SEP-1577 sampling, `dreame_shutdown()`, `show_dreame_status_app()` (Prefab card)
 - **Prompts**: `dreame_quick_start`, `dreame_diagnostics`
 - **Skills**: `skill://dreame-operator/SKILL.md` (also `GET /api/skills`)
@@ -62,6 +63,7 @@ Protocol layer extracted from [Tasshack/dreame-vacuum](https://github.com/Tassha
 | `DREAME_REF_PATH` |  | Path to tasshack ref clone (default: `D:/Dev/repos/tasshack_dreame_vacuum_ref`) |
 | `DREAME_MCP_PORT` |  | Backend port (default: `10894`) |
 | `DREAME_IP` / `DREAME_TOKEN` |  | Local miio (null token if token empty); hybrid with cloud for maps |
+| `DREAME_ENV_FILE` |  | Dotenv file with the variables above, loaded first (keeps secrets out of MCP client configs) |
 
 ## Development and tests
 
@@ -114,6 +116,31 @@ If you don't have `just` installed:
    # Start backend + webapp together
    .\webapp\start.ps1
    ```
+
+## Cleaning selected rooms
+
+The saved map splits the floor into rooms (segments). Each has an id, the name
+given in the Dreame app (or its room type: Kitchen, Corridor, ...).
+
+- `dreame_rooms(refresh=False)` — table `id | name | type`. The list is cached
+  for 10 minutes; `refresh=True` re-downloads the map.
+- `dreame_clean_rooms(rooms, repeats=1, suction=None, water=None)` — starts
+  cleaning only those rooms, in the given order. `rooms` takes ids or names;
+  names match case-insensitively, also by room type in English or Russian
+  (`"Kitchen"`, `"кухня"`, `"коридор"`, `"спальня"`, `3`). An unknown or
+  ambiguous name returns the room list and sends nothing. `repeats` is 1-3;
+  `suction` is `quiet|standard|strong|turbo`; `water` is `low|medium|high`.
+  Unset values use the robot's current settings, and the cleaning mode
+  (vacuum, mop, both) stays as set in the app.
+- Same through `dreame_tool(operation="rooms")` and
+  `dreame_tool(operation="clean_rooms", param1="Kitchen,Corridor", param2=2)`.
+- REST: `GET /api/v1/rooms`, `POST /api/v1/rooms/clean`
+  `{"rooms": ["Kitchen"], "repeats": 1}` (app pages only, like other control).
+
+Under the hood this is MIoT action START_CUSTOM (siid 4, aiid 1) with status 18
+(segment cleaning) and `{"selects": [[room, repeats, suction, water, 1], ...]}`,
+the same command the Tasshack integration sends. Tested on an L40s Ultra
+(`dreame.vacuum.r2551a`) through the DreameHome cloud.
 
 ## MCP client config
 

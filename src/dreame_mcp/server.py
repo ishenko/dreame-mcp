@@ -11,7 +11,7 @@ import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -20,16 +20,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastmcp import FastMCP
 from fastmcp.server.server import ToolResult  # type: ignore[attr-defined]
+from pydantic import Field
 
 from .activity_log import ActivityLog, create_log_router, install_log_handler
 from .agentic import dreame_agentic_workflow
 from .client import DreameHomeClient, client_from_env
 from .portmanteau import (
+    _format_clean_rooms_md,
+    _format_rooms_md,
+    clean_rooms_data,
     dreame_tool,
     execute_control_data,
     fetch_map_data,
+    fetch_rooms_data,
     fetch_status_data,
     offline_reasons,
+    split_rooms,
 )
 from .state import _state
 
@@ -222,8 +228,9 @@ async def global_exception_handler(request, exc):
 
 mcp = FastMCP.from_fastapi(app, name="Dreame D20 Pro Plus")
 
-_READ_ONLY = {"readonly": True}
-_MUTATING = {}
+# Standard MCP hints: clients such as Hermes gate on readOnlyHint.
+_READ_ONLY = {"readOnlyHint": True}
+_MUTATING = {"readOnlyHint": False, "destructiveHint": False}
 
 # ---------------------------------------------------------------------------
 # Help tool
@@ -233,6 +240,8 @@ _HELP_CATEGORIES = {
     "status": "Robot status (battery, state, area). dreame_tool(operation='status').",
     "map": "LIDAR map image + room data. dreame_tool(operation='map').",
     "control": "start_clean, stop, pause, go_home, find_robot. Supports Local (IP/Token) or Cloud.",
+    "rooms": "dreame_rooms() lists rooms of the saved map; dreame_clean_rooms(rooms=['Kitchen', 5]) "
+    "cleans only those rooms (names, aliases or ids; optional repeats/suction/water).",
     "connection": "Set DREAME_IP/TOKEN (Local) or DREAME_USER/PASSWORD (Cloud).",
     "agentic": "dreame_agentic_workflow(goal=...) — LLM plans and executes multi-step goals via sampling.",
 }
@@ -272,6 +281,61 @@ async def dreame_help(category: str | None = None, topic: str | None = None) -> 
 mcp.tool(annotations=_MUTATING)(dreame_tool)
 mcp.tool(annotations=_READ_ONLY)(dreame_help)
 mcp.tool(annotations=_MUTATING)(dreame_agentic_workflow)
+
+
+@mcp.tool(annotations=_READ_ONLY)
+async def dreame_rooms(
+    refresh: Annotated[bool, Field(description="Re-download the map instead of using the 10-minute cache.")] = False,
+) -> str:
+    """List the rooms (segments) of the robot's saved map.
+
+    ## Return Format
+    Markdown table: id | name | type. Names are the ones set in the Dreame app
+    (custom names first, otherwise the room type, e.g. Kitchen, Corridor).
+
+    ## Examples
+    dreame_rooms()
+    dreame_rooms(refresh=True)
+    """
+    return _format_rooms_md(await fetch_rooms_data(_state.get("client"), refresh=refresh))
+
+
+@mcp.tool(annotations=_MUTATING)
+async def dreame_clean_rooms(
+    rooms: Annotated[
+        list[int | str],
+        Field(
+            description="Rooms to clean, in order: ids from dreame_rooms or names/aliases "
+            "(e.g. ['Kitchen'], ['спальня', 'коридор'], [3, 5])."
+        ),
+    ],
+    repeats: Annotated[int, Field(ge=1, le=3, description="Passes per room, 1-3.")] = 1,
+    suction: Annotated[
+        str | None,
+        Field(description="quiet | standard | strong | turbo. Default: the robot's current setting."),
+    ] = None,
+    water: Annotated[
+        str | None,
+        Field(description="Mop water: low | medium | high. Default: the robot's current setting."),
+    ] = None,
+) -> str:
+    """Start cleaning only the selected rooms (segment cleaning).
+
+    Uses the robot's current mode (vacuum / mop / both) from the Dreame app.
+    Unknown or ambiguous names return the room list instead of starting.
+
+    ## Return Format
+    "### Room cleaning started" with rooms, passes, suction and water, or
+    "### Room cleaning failed" with the error and the room list.
+
+    ## Examples
+    dreame_clean_rooms(rooms=["Kitchen"])
+    dreame_clean_rooms(rooms=["спальня", "коридор"], repeats=2, suction="strong")
+    """
+    data = await clean_rooms_data(
+        _state.get("client"), split_rooms(rooms), repeats=repeats, suction=suction, water=water
+    )
+    return _format_clean_rooms_md(data)
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -787,6 +851,28 @@ async def api_control(cmd: str):
     if not out.get("success"):
         raise HTTPException(status_code=502, detail=out.get("error", "Control failed"))
     return out
+
+
+@app.get("/api/v1/rooms")
+async def api_rooms(refresh: bool = False):
+    data = await fetch_rooms_data(_state.get("client"), refresh=refresh)
+    if not data.get("success"):
+        raise HTTPException(status_code=503, detail=data.get("error"))
+    return data
+
+
+@app.post("/api/v1/rooms/clean", dependencies=[Depends(app_pages_only)])
+async def api_clean_rooms(payload: dict):
+    data = await clean_rooms_data(
+        _state.get("client"),
+        split_rooms(payload.get("rooms")),
+        repeats=payload.get("repeats", 1),
+        suction=payload.get("suction"),
+        water=payload.get("water"),
+    )
+    if not data.get("success"):
+        raise HTTPException(status_code=400, detail=data.get("error"))
+    return data
 
 
 @app.get("/api/v1/diagnostics")
